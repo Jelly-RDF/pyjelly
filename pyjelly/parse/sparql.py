@@ -24,11 +24,12 @@ from pyjelly.options import (
     MAX_DATATYPE_LOOKUP_SIZE,
     MAX_NAME_LOOKUP_SIZE,
     MAX_PREFIX_LOOKUP_SIZE,
-    MAX_ROWS_PER_BYTE,
     MAX_SPARQL_FRAME_ROWS,
     MAX_SPARQL_FRAME_VALUES,
+    MAX_SPARQL_VALUES_PER_BYTE,
     MIN_COLUMN_NAME_LOOKUP_SIZE,
     SPARQL_MAX_VERSION,
+    SPARQL_VALUES_BEFORE_RATIO_CHECK,
     VERSION_1_2,
     LookupPreset,
     StreamParameters,
@@ -184,6 +185,8 @@ class SparqlDecoder:
         max_rows (int): maximum rows per frame.
         max_values (int): maximum values (rows times variables) per frame. A frame
             is decoded all at once, so this caps its memory use.
+        budget (RowBudget | None): counts the values of the frames against the
+            bytes read, see read_result_sets(). None for no limit.
 
     """
 
@@ -194,11 +197,13 @@ class SparqlDecoder:
         row_factory: RowFactory = tuple_rows,
         max_rows: int = MAX_SPARQL_FRAME_ROWS,
         max_values: int = MAX_SPARQL_FRAME_VALUES,
+        budget: RowBudget | None = None,
     ) -> None:
         self.adapter_factory = adapter_factory
         self.row_factory = row_factory
         self.max_rows = min(max_rows, MAX_ROWS)
         self.max_values = max_values
+        self.budget = budget
         #: Stream options, once read
         self.options: jelly.SparqlResultsOptions | None = None
         self.decoder: Decoder | None = None
@@ -324,12 +329,15 @@ class SparqlDecoder:
             msg = f"the frame has {rows} rows, more than the {self.max_rows} allowed"
             raise JellyConformanceError(msg)
         # A row counts as one value even without variables: it is still a row
-        if rows * max(len(variables), 1) > self.max_values:
+        values = rows * max(len(variables), 1)
+        if values > self.max_values:
             msg = (
                 f"the frame has {rows} rows of {len(variables)} variables, more than "
                 f"the {self.max_values} values allowed"
             )
             raise JellyConformanceError(msg)
+        if self.budget is not None:
+            self.budget.add_rows(values)
 
         columns = self.columns
         assert columns is not None
@@ -397,25 +405,24 @@ class SparqlDecoder:
 
 
 def sparql_frames(
-    inp: IO[bytes] | bytes, *, max_rows_per_byte: int | None = MAX_ROWS_PER_BYTE
+    inp: IO[bytes] | bytes, *, budget: RowBudget | None = None
 ) -> Iterator[jelly.SparqlResultsFrame]:
     """
     Iterate the frames of a Jelly-SPARQL stream, delimited or not.
 
     Args:
         inp (IO[bytes] | bytes): the stream.
-        max_rows_per_byte (int | None): maximum rows per byte read, once the
-            stream has more than ROWS_BEFORE_RATIO_CHECK rows. None for no limit.
-            See RowBudget.
+        budget (RowBudget | None): gets the bytes read, for the SparqlDecoder that
+            counts the values against them.
 
     Raises:
-        JellyConformanceError: if the stream is empty, isn't Jelly-SPARQL, or has
-            too many rows for its size.
+        JellyConformanceError: if the stream is empty, or isn't Jelly-SPARQL.
 
     """
     if isinstance(inp, (bytes, bytearray, memoryview)):
         inp = io.BytesIO(inp)
-    budget = RowBudget(max_rows_per_byte)
+    if budget is None:
+        budget = RowBudget(None)
     inp, delimited = detect_delimited(inp, SPARQL_FRAME_TAGS)
     if not delimited:
         data = inp.read()
@@ -426,7 +433,7 @@ def sparql_frames(
             frame = parse(jelly.SparqlResultsFrame, data)
         except DECODE_ERRORS as error:
             raise _not_sparql(error) from None
-        budget.add(frame.row_count, len(data))
+        budget.add_bytes(len(data))
         return iter((frame,))
     return _delimited_frames(inp, budget)
 
@@ -458,7 +465,7 @@ def _delimited_frames(
             )
             raise ValueError(msg) from error
         # The length prefix takes at least one byte
-        budget.add(frame.row_count, len(data) + 1)
+        budget.add_bytes(len(data) + 1)
         yield frame
 
 
@@ -658,7 +665,7 @@ def read_result_sets(  # noqa: PLR0913 keyword-only options
     row_factory: RowFactory = tuple_rows,
     max_rows: int = MAX_SPARQL_FRAME_ROWS,
     max_values: int = MAX_SPARQL_FRAME_VALUES,
-    max_rows_per_byte: int | None = MAX_ROWS_PER_BYTE,
+    max_values_per_byte: int | None = MAX_SPARQL_VALUES_PER_BYTE,
 ) -> Iterator[SparqlResultSet]:
     """
     Read the result sets of a Jelly-SPARQL stream.
@@ -674,23 +681,28 @@ def read_result_sets(  # noqa: PLR0913 keyword-only options
         row_factory (RowFactory): builds the rows. Tuples by default.
         max_rows (int): maximum rows per frame.
         max_values (int): maximum values (rows times variables) per frame.
-        max_rows_per_byte (int | None): maximum rows per byte read, once the
-            stream has more than ROWS_BEFORE_RATIO_CHECK rows. None for no limit.
-            A few bytes can repeat a value over millions of rows, and the rows
-            take memory.
+        max_values_per_byte (int | None): maximum values (rows times variables,
+            at least 1 per row) per byte read, once the stream has more than
+            SPARQL_VALUES_BEFORE_RATIO_CHECK values. None for no limit. A few bytes can
+            repeat a value over millions of rows, and the values take memory.
 
     Yields:
         SparqlResultSet: the result sets, in order.
 
     """
+    budget = RowBudget(
+        max_values_per_byte,
+        before_check=SPARQL_VALUES_BEFORE_RATIO_CHECK,
+        unit="values",
+    )
     decoder = SparqlDecoder(
         adapter_factory,
         row_factory=row_factory,
         max_rows=max_rows,
         max_values=max_values,
+        budget=budget,
     )
-    frames = sparql_frames(inp, max_rows_per_byte=max_rows_per_byte)
-    reader = ResultSetReader(frames, decoder)
+    reader = ResultSetReader(sparql_frames(inp, budget=budget), decoder)
     while (first := reader.next()) is not None:
         result_set = SparqlResultSet(reader, first)
         yield result_set
@@ -704,7 +716,7 @@ def read_result_set(  # noqa: PLR0913 keyword-only options
     row_factory: RowFactory = tuple_rows,
     max_rows: int = MAX_SPARQL_FRAME_ROWS,
     max_values: int = MAX_SPARQL_FRAME_VALUES,
-    max_rows_per_byte: int | None = MAX_ROWS_PER_BYTE,
+    max_values_per_byte: int | None = MAX_SPARQL_VALUES_PER_BYTE,
 ) -> SparqlResultSet:
     """
     Read the single result set of a FLAT Jelly-SPARQL stream.
@@ -724,7 +736,7 @@ def read_result_set(  # noqa: PLR0913 keyword-only options
         row_factory=row_factory,
         max_rows=max_rows,
         max_values=max_values,
-        max_rows_per_byte=max_rows_per_byte,
+        max_values_per_byte=max_values_per_byte,
     )
     result_set = next(result_sets)
     if result_set.reader.decoder.punctuated:

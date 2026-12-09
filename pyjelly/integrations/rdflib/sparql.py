@@ -21,7 +21,7 @@ from rdflib.term import Identifier, Variable
 from pyjelly.errors import JellyConformanceError, JellyIncompleteResultsError
 from pyjelly.integrations.rdflib.decode import BindingRows, RDFLibAdapter
 from pyjelly.integrations.rdflib.encode import RDFLibTermEncoder
-from pyjelly.options import MAX_ROWS_PER_BYTE, SparqlOptions
+from pyjelly.options import MAX_SPARQL_VALUES_PER_BYTE, SparqlOptions
 from pyjelly.parse.decode import Adapter, ParserOptions
 from pyjelly.parse.sparql import (
     AdapterFactory,
@@ -139,7 +139,7 @@ def parse_jelly_sparql(
     *,
     validate_iris: bool = False,
     lazy: bool = False,
-    max_rows_per_byte: int | None = MAX_ROWS_PER_BYTE,
+    max_values_per_byte: int | None = MAX_SPARQL_VALUES_PER_BYTE,
 ) -> JellySparqlResult:
     """
     Read SPARQL query results from Jelly-SPARQL.
@@ -152,10 +152,10 @@ def parse_jelly_sparql(
         lazy (bool): read the rows during iteration instead of all at once. The
             stream must stay open until the result has been iterated, and the
             error of incomplete results is raised at the end of the iteration.
-        max_rows_per_byte (int | None): maximum rows per byte read, once the
-            stream has more than 2^20 rows, to stop a few bytes from making
-            millions of rows. None for no limit, e.g. for a trusted endpoint
-            whose results repeat the same values a lot.
+        max_values_per_byte (int | None): maximum values (rows times variables)
+            per byte read, once the stream has more than 2^20 values, to stop a
+            few bytes from making millions of rows. None for no limit, e.g. for
+            a trusted endpoint whose results repeat the same values a lot.
 
     Returns:
         JellySparqlResult: the results, an rdflib Result.
@@ -173,7 +173,7 @@ def parse_jelly_sparql(
             inp,
             adapter_factory,
             row_factory=binding_rows,
-            max_rows_per_byte=max_rows_per_byte,
+            max_values_per_byte=max_values_per_byte,
         )
     except JellyIncompleteResultsError as error:
         # An incomplete boolean result
@@ -342,7 +342,7 @@ class RDFLibJellySparqlParser(ResultParser):
         *,
         validate_iris: bool = False,
         lazy: bool = False,
-        max_rows_per_byte: int | None = MAX_ROWS_PER_BYTE,
+        max_values_per_byte: int | None = MAX_SPARQL_VALUES_PER_BYTE,
     ) -> Result:
         """
         Read the results.
@@ -355,7 +355,7 @@ class RDFLibJellySparqlParser(ResultParser):
                 parse_jelly_sparql().
             lazy (bool): read the rows during iteration, see parse_jelly_sparql().
                 Only for streams, not paths.
-            max_rows_per_byte (int | None): maximum rows per byte read, see
+            max_values_per_byte (int | None): maximum values per byte read, see
                 parse_jelly_sparql().
 
         """
@@ -364,14 +364,16 @@ class RDFLibJellySparqlParser(ResultParser):
                 source,
                 validate_iris=validate_iris,
                 lazy=lazy,
-                max_rows_per_byte=max_rows_per_byte,
+                max_values_per_byte=max_values_per_byte,
             )
         if lazy:
             msg = "lazy reading needs a stream that stays open, not a path"
             raise ValueError(msg)
         with Path(source).open("rb") as inp:
             return parse_jelly_sparql(
-                inp, validate_iris=validate_iris, max_rows_per_byte=max_rows_per_byte
+                inp,
+                validate_iris=validate_iris,
+                max_values_per_byte=max_values_per_byte,
             )
 
 

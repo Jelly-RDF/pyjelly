@@ -4,7 +4,7 @@ from collections.abc import Callable, Generator, Iterable, MutableMapping
 from contextvars import ContextVar
 from typing import IO, Final, cast
 
-from rdflib import Node
+from rdflib import Node, URIRef
 from rdflib.graph import DATASET_DEFAULT_GRAPH_ID, ConjunctiveGraph, Dataset, Graph
 from rdflib.parser import InputSource
 from rdflib.parser import Parser as RDFLibParser
@@ -175,11 +175,13 @@ def parse_jelly_grouped(  # noqa: PLR0913 keyword-only options
             options,
         ):
             sink = graph_factory()
+            bindings: dict[str, URIRef] = {}
             for graph_item in graph:
                 if isinstance(graph_item, Prefix):
-                    sink.bind(graph_item.prefix, graph_item.iri)
+                    bindings[graph_item.prefix] = graph_item.iri
                 else:
                     sink.add(graph_item)
+            _bind_all(sink, bindings)
             yield sink
         return
     elif options.stream_types.physical_type in (
@@ -196,13 +198,15 @@ def parse_jelly_grouped(  # noqa: PLR0913 keyword-only options
             options,
         ):
             sink = dataset_factory()
+            bindings = {}
             for item in dataset:
                 if isinstance(item, Prefix):
-                    sink.bind(item.prefix, item.iri)
+                    bindings[item.prefix] = item.iri
                 else:
                     s, p, o, graph_name = item
                     context = sink.get_context(graph_name)
                     sink.add((s, p, o, context))
+            _bind_all(sink, bindings)
             yield sink
         return
 
@@ -211,6 +215,18 @@ def parse_jelly_grouped(  # noqa: PLR0913 keyword-only options
     )
     msg = f"the stream type {physical_type_name} is not supported "
     raise NotImplementedError(msg)
+
+
+def _bind_all(sink: Graph, bindings: dict[str, URIRef]) -> None:
+    """
+    Bind the namespaces declared in a stream, the last IRI of each prefix.
+
+    As rdflib's Turtle parser, once per prefix after reading: Graph.bind does
+    not replace a prefix bound to another IRI, but finds a new one (prefix1,
+    prefix2, ...), in time that grows with the number of such prefixes.
+    """
+    for prefix, iri in bindings.items():
+        sink.bind(prefix, iri)
 
 
 ADD_BATCH_SIZE: Final = 1000
@@ -268,9 +284,10 @@ def parse_jelly_to_graph(
         return sink
 
     # The Graph or Dataset class changes add(), so it gets every statement
+    bindings: dict[str, URIRef] = {}
     for item in items:
         if isinstance(item, Prefix):
-            sink.bind(item.prefix, item.iri)
+            bindings[item.prefix] = item.iri
         if isinstance(item, Triple):
             sink.add(item)
         if isinstance(item, Quad):
@@ -280,6 +297,7 @@ def parse_jelly_to_graph(
             else:
                 context = cast(Dataset, sink).get_context(graph_name)
             sink.add((s, p, o, context))  # type: ignore[arg-type]
+    _bind_all(sink, bindings)
     return sink
 
 
@@ -309,6 +327,7 @@ def _add_to_store(
     store = sink.store
     batch: list[tuple[Node, Node, Node, Graph]] = []
     contexts: dict[GraphName, Graph] = {}
+    bindings: dict[str, URIRef] = {}
     # Repeated graph names are the same objects, so they are checked first
     last_graph_name: object = None
     context = sink
@@ -327,16 +346,13 @@ def _add_to_store(
             s, p, o = item
             batch.append((s, p, o, sink))
         elif isinstance(item, Prefix):
-            # Statements before the prefix are added first, to keep the order
-            if batch:
-                store.addN(batch)
-                batch = []
-            sink.bind(item.prefix, item.iri)
+            bindings[item.prefix] = item.iri
         if len(batch) >= ADD_BATCH_SIZE:
             store.addN(batch)
             batch = []
     if batch:
         store.addN(batch)
+    _bind_all(sink, bindings)
 
 
 def parse_jelly_flat(

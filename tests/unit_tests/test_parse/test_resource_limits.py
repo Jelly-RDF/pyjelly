@@ -11,6 +11,7 @@ import io
 
 import pytest
 from google.protobuf.message import DecodeError
+from rdflib import Graph, URIRef
 
 from pyjelly import jelly
 from pyjelly.errors import JellyConformanceError
@@ -23,7 +24,9 @@ from pyjelly.options import (
     MAX_FRAMES_BEFORE_OPTIONS,
     MAX_ROWS_PER_BYTE,
     MAX_SPARQL_FRAME_ROWS,
+    MAX_SPARQL_VALUES_PER_BYTE,
     ROWS_BEFORE_RATIO_CHECK,
+    SPARQL_VALUES_BEFORE_RATIO_CHECK,
     LookupPreset,
     StreamParameters,
 )
@@ -128,19 +131,21 @@ def test_rejects_many_different_frames_before_the_options() -> None:
 
 
 def test_row_budget() -> None:
-    budget = RowBudget(max_rows_per_byte=2)
+    budget = RowBudget(max_per_byte=2)
     # Any number of rows up to the threshold
-    budget.add(ROWS_BEFORE_RATIO_CHECK, 1)
-    budget.add(0, ROWS_BEFORE_RATIO_CHECK)
+    budget.add_bytes(1)
+    budget.add_rows(ROWS_BEFORE_RATIO_CHECK)
+    budget.add_bytes(ROWS_BEFORE_RATIO_CHECK)
     # Then 2 per byte, of the 2^20 + 1 bytes
-    budget.add(ROWS_BEFORE_RATIO_CHECK + 2, 0)
+    budget.add_rows(ROWS_BEFORE_RATIO_CHECK + 2)
     with pytest.raises(JellyConformanceError, match="more than the 2 rows per byte"):
-        budget.add(1, 0)
+        budget.add_rows(1)
 
 
 def test_row_budget_without_limit() -> None:
-    budget = RowBudget(max_rows_per_byte=None)
-    budget.add(10 * ROWS_BEFORE_RATIO_CHECK, 1)
+    budget = RowBudget(max_per_byte=None)
+    budget.add_bytes(1)
+    budget.add_rows(10 * ROWS_BEFORE_RATIO_CHECK)
 
 
 def repeated_triple(rows: int, *, delimit: bool) -> bytes:
@@ -195,13 +200,13 @@ def count_sparql_rows(
     data: bytes,
     *,
     max_rows: int = MAX_SPARQL_FRAME_ROWS,
-    max_rows_per_byte: int | None = MAX_ROWS_PER_BYTE,
+    max_values_per_byte: int | None = MAX_SPARQL_VALUES_PER_BYTE,
 ) -> int:
     result_sets = read_result_sets(
         io.BytesIO(data),
         GenericStatementSinkAdapter,
         max_rows=max_rows,
-        max_rows_per_byte=max_rows_per_byte,
+        max_values_per_byte=max_values_per_byte,
     )
     return sum(sum(1 for _ in result_set) for result_set in result_sets)
 
@@ -209,22 +214,45 @@ def count_sparql_rows(
 def test_rejects_sparql_rows_above_the_threshold() -> None:
     # Each frame is 5 bytes
     data = sparql_rows(1 << 20, 2)
-    with pytest.raises(JellyConformanceError, match="rows per byte allowed"):
+    with pytest.raises(JellyConformanceError, match="values per byte allowed"):
         count_sparql_rows(data)
 
 
 def test_sparql_rows_without_limit() -> None:
     data = sparql_rows(1 << 20, 2)
-    assert count_sparql_rows(data, max_rows_per_byte=None) == 2 << 20
+    assert count_sparql_rows(data, max_values_per_byte=None) == 2 << 20
 
 
 def test_rejects_sparql_rows_above_the_threshold_not_delimited() -> None:
-    rows = ROWS_BEFORE_RATIO_CHECK + 1
+    rows = SPARQL_VALUES_BEFORE_RATIO_CHECK + 1
     frame = jelly.SparqlResultsFrame(options=SPARQL_OPTIONS, row_count=rows)
     data = frame.SerializeToString()
-    with pytest.raises(JellyConformanceError, match="rows per byte allowed"):
+    with pytest.raises(JellyConformanceError, match="values per byte allowed"):
         count_sparql_rows(data, max_rows=rows)
-    assert count_sparql_rows(data, max_rows=rows, max_rows_per_byte=None) == rows
+    assert count_sparql_rows(data, max_rows=rows, max_values_per_byte=None) == rows
+
+
+def wide_sparql_frame(variables: int, rows: int) -> bytes:
+    """Return a frame where each variable is bound to one IRI in every row."""
+    column = jelly.RdfColumn(name_ids=[1], layouts=[15, rows - 2 - 15])
+    frame = jelly.SparqlResultsFrame(
+        options=SPARQL_OPTIONS,
+        variables=[f"v{i}" for i in range(variables)],
+        row_count=rows,
+        names=[jelly.RdfLookupEntryPacked(id=1, values=["http://example.org/"])],
+        columns=[column] * variables,
+    )
+    out = io.BytesIO()
+    write_delimited(frame, out)
+    return out.getvalue()
+
+
+def test_rejects_wide_sparql_frame() -> None:
+    # Fewer rows than the threshold, but more values
+    rows = SPARQL_VALUES_BEFORE_RATIO_CHECK // 2
+    assert count_sparql_rows(wide_sparql_frame(2, rows)) == rows
+    with pytest.raises(JellyConformanceError, match="values per byte allowed"):
+        count_sparql_rows(wide_sparql_frame(3, rows))
 
 
 # Rows of no variables
@@ -238,3 +266,80 @@ def test_rows_of_no_variables_count_as_values() -> None:
     decoder = SparqlDecoder(GenericStatementSinkAdapter, max_values=10)
     frame.row_count = 10
     assert len(decoder.decode(frame).rows) == 10
+
+
+# IRIs made of long prefixes
+
+
+def long_prefix_stream(prefix_length: int, names: int) -> bytes:
+    """
+    Return a Jelly-RDF 1.1 stream of `names` subjects with 2 long prefixes each.
+
+    Each subject IRI is made anew from a prefix of `prefix_length` characters, and
+    takes a few bytes to refer to.
+    """
+    row = jelly.RdfStreamRow
+    iri = jelly.RdfIri
+    options = jelly.RdfStreamOptions(
+        physical_type=jelly.PHYSICAL_STREAM_TYPE_TRIPLES,
+        logical_type=jelly.LOGICAL_STREAM_TYPE_FLAT_TRIPLES,
+        max_name_table_size=16384,
+        max_prefix_table_size=8,
+        version=2,
+    )
+    rows = [
+        row(options=options),
+        row(prefix=jelly.RdfPrefixEntry(id=1, value="http://a/" + "a" * prefix_length)),
+        row(prefix=jelly.RdfPrefixEntry(id=2, value="http://b/" + "b" * prefix_length)),
+        row(prefix=jelly.RdfPrefixEntry(id=3, value="http://p/")),
+    ]
+    rows += [row(name=jelly.RdfNameEntry(value=f"n{i}")) for i in range(names)]
+    p = iri(prefix_id=3, name_id=1)
+    rows.append(row(triple=jelly.RdfTriple(s_iri=p, p_iri=p, o_iri=p)))
+    for i in range(1, names + 1):
+        for prefix in (1, 2):
+            # The predicate and object repeat
+            subject = iri(prefix_id=prefix, name_id=i)
+            rows.append(row(triple=jelly.RdfTriple(s_iri=subject)))
+    return delimited(jelly.RdfStreamFrame(rows=rows))
+
+
+def test_rejects_long_prefixes_used_many_times() -> None:
+    # 16k IRIs of 10k characters (160 MB) from 20k characters of prefixes
+    data = long_prefix_stream(10_000, 8000)
+    assert len(data) < 300_000
+    with pytest.raises(JellyConformanceError, match="characters of IRIs"):
+        list(parse_jelly_flat(io.BytesIO(data)))
+
+
+def test_long_prefixes_up_to_the_threshold() -> None:
+    # 4000 IRIs of 1000 characters, under IRI_CHARS_BEFORE_RATIO_CHECK
+    data = long_prefix_stream(1000, 2000)
+    assert sum(1 for _ in parse_jelly_flat(io.BytesIO(data))) == 4001
+
+
+# Namespace declarations
+
+
+def test_redeclared_prefix_is_bound_once() -> None:
+    row = jelly.RdfStreamRow
+    options = jelly.RdfStreamOptions(
+        physical_type=jelly.PHYSICAL_STREAM_TYPE_TRIPLES,
+        logical_type=jelly.LOGICAL_STREAM_TYPE_FLAT_TRIPLES,
+        max_name_table_size=128,
+        max_prefix_table_size=8,
+        version=2,
+    )
+    rows = [row(options=options)]
+    for i in range(2000):
+        rows.append(row(name=jelly.RdfNameEntry(id=1, value=f"http://x/{i}/")))
+        declaration = jelly.RdfNamespaceDeclaration(
+            name="a", value=jelly.RdfIri(name_id=1)
+        )
+        rows.append(row(namespace=declaration))
+    data = delimited(jelly.RdfStreamFrame(rows=rows))
+    graph = Graph(bind_namespaces="none").parse(io.BytesIO(data), format="jelly")
+    # The last declaration, and no renamed prefixes for the earlier ones
+    namespaces = dict(graph.namespaces())
+    assert namespaces["a"] == URIRef("http://x/1999/")
+    assert not [prefix for prefix in namespaces if prefix[1:].isdigit()]

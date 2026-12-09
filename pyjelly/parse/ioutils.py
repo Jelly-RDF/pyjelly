@@ -419,38 +419,52 @@ class RowBudget:
 
     A frame of the column layout or of Jelly-SPARQL says how many rows it has,
     and can repeat one value in all of them. So a few bytes can make millions of
-    rows, which take time and memory to read. After ROWS_BEFORE_RATIO_CHECK rows,
-    the stream can have at most `max_rows_per_byte` rows per byte read.
+    rows, which take time and memory to read. After `before_check` rows, the
+    stream can have at most `max_per_byte` rows per byte read.
 
     Args:
-        max_rows_per_byte (int | None): rows allowed per byte, None for no limit.
+        max_per_byte (int | None): rows allowed per byte, None for no limit.
+        before_check (int): rows the stream can always have.
+        unit (str): what is counted, for the error message. Jelly-SPARQL counts
+            values (rows times variables), as each takes memory.
 
     """
 
-    def __init__(self, max_rows_per_byte: int | None = MAX_ROWS_PER_BYTE) -> None:
-        self.max_rows_per_byte = max_rows_per_byte
+    def __init__(
+        self,
+        max_per_byte: int | None = MAX_ROWS_PER_BYTE,
+        before_check: int = ROWS_BEFORE_RATIO_CHECK,
+        unit: str = "rows",
+    ) -> None:
+        self.max_per_byte = max_per_byte
+        self.before_check = before_check
+        self.unit = unit
         self.rows = 0
         self.bytes_read = 0
 
-    def add(self, rows: int, size: int) -> None:
+    def add_bytes(self, size: int) -> None:
+        """Count `size` bytes read, before the rows they hold."""
+        self.bytes_read += size
+
+    def add_rows(self, rows: int) -> None:
         """
-        Count a frame of `rows` rows and `size` bytes.
+        Count `rows` rows.
 
         Raises:
             JellyConformanceError: if the stream has too many rows for its size.
 
         """
         self.rows += rows
-        self.bytes_read += size
-        limit = self.max_rows_per_byte
+        limit = self.max_per_byte
         if (
             limit is not None
-            and self.rows > ROWS_BEFORE_RATIO_CHECK
+            and self.rows > self.before_check
             and self.rows > limit * self.bytes_read
         ):
+            unit = self.unit
             msg = (
-                f"the stream has {self.rows} rows in {self.bytes_read} bytes, more "
-                f"than the {limit} rows per byte allowed"
+                f"the stream has {self.rows} {unit} in {self.bytes_read} bytes, "
+                f"more than the {limit} {unit} per byte allowed"
             )
             raise JellyConformanceError(msg)
 
@@ -494,7 +508,8 @@ def frame_iterator(
         except DECODE_ERRORS as error:
             raise _not_jelly(error) from None
         # The length prefix takes at least one byte
-        budget.add(_column_rows(frame), len(data) + 1)
+        budget.add_bytes(len(data) + 1)
+        budget.add_rows(_column_rows(frame))
         yield frame
 
 
@@ -565,7 +580,9 @@ def get_options_and_frames(
         frame = parse(jelly.RdfStreamFrame, data)
     except DECODE_ERRORS as error:
         raise _not_jelly(error) from None
-    RowBudget().add(_column_rows(frame), len(data))
+    budget = RowBudget()
+    budget.add_bytes(len(data))
+    budget.add_rows(_column_rows(frame))
 
     if not frame.rows:
         return _empty_stream_options(delimited=False), iter((frame,))
