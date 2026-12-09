@@ -50,6 +50,8 @@ When writing, the rows of an RDFLib result are written as the query makes them, 
 
     Iterate a lazy result with a `for` loop. `list(result)`, `len(result)` and `bool(result)` read all of its rows first, as for any RDFLib result.
 
+A frame can repeat one value over many rows, so a few bytes of Jelly-SPARQL can stand for millions of rows. To keep a small response from using up memory, pyjelly counts the values (rows times variables) and allows at most 10 per byte read once a stream has more than 2^20 of them. Beyond that, it raises `JellyConformanceError`. If you trust the endpoint and its results repeat the same values a lot, turn the check off with `Result.parse(file, format="jelly", max_values_per_byte=None)`.
+
 ### Incomplete results
 
 A query can fail after some of its results were already written, for example in case of a timeout, or a broken backend. Jelly-SPARQL then ends the stream with an error, so that readers know that the results are incomplete. pyjelly does this for you: if getting a row fails while results are being written, the stream ends with the error, and the error is raised.

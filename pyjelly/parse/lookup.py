@@ -21,6 +21,8 @@ class LookupDecoder:
 
     last_assigned_index: int
     last_reused_index: int
+    #: Characters of all entries assigned, see Decoder.new_iri()
+    chars: int
 
     def __init__(self, *, lookup_size: int) -> None:
         self.lookup_size = lookup_size
@@ -28,6 +30,7 @@ class LookupDecoder:
         self.data: list[str | None] = [None] * lookup_size
         self.last_assigned_index = 0
         self.last_reused_index = 0
+        self.chars = 0
 
     def assign_entry(self, index: int, value: str) -> None:
         previous_index = self.last_assigned_index
@@ -41,6 +44,7 @@ class LookupDecoder:
             raise JellyConformanceError(msg)
         self.data[index - 1] = value
         self.last_assigned_index = index
+        self.chars += len(value)
 
     def at(self, index: int) -> str:
         self.last_reused_index = index

@@ -67,6 +67,34 @@ MAX_SPARQL_FRAME_ROWS: Final[int] = 1 << 20
 #: Maximum values per frame accepted when reading. A frame is decoded all at once,
 #: so this caps its memory use.
 MAX_SPARQL_FRAME_VALUES: Final[int] = 1 << 24
+#: Values (rows times variables, at least one per row) a stream can always have
+#: when reading. Beyond these, it can have at most MAX_SPARQL_VALUES_PER_BYTE
+#: values per byte read, see ROWS_BEFORE_RATIO_CHECK.
+SPARQL_VALUES_BEFORE_RATIO_CHECK: Final[int] = 1 << 20
+#: Maximum values per byte read, see SPARQL_VALUES_BEFORE_RATIO_CHECK
+MAX_SPARQL_VALUES_PER_BYTE: Final[int] = 10
+
+#: Largest frame of a delimited stream accepted when reading, in bytes. Protobuf
+#: messages cannot be larger. The length prefix of a frame can claim any size.
+MAX_FRAME_SIZE: Final[int] = (1 << 31) - 1
+#: Rows (statements of the column layout) a stream can always have when reading.
+#: Beyond these, it can have at most MAX_ROWS_PER_BYTE rows per byte read: a frame
+#: can repeat a value in any number of rows, so a few bytes could otherwise make
+#: millions of rows.
+ROWS_BEFORE_RATIO_CHECK: Final[int] = 1 << 20
+#: Maximum rows per byte read, see ROWS_BEFORE_RATIO_CHECK
+MAX_ROWS_PER_BYTE: Final[int] = 10
+#: Characters of IRIs a stream can always make when reading. Beyond these, its
+#: IRIs can have at most MAX_IRI_CHARS_PER_ENTRY_CHAR characters per character of
+#: the name and prefix entries they are made of (and one per IRI made): an IRI
+#: joins a prefix and a name, so a long prefix could otherwise make many long
+#: IRIs from a few bytes.
+IRI_CHARS_BEFORE_RATIO_CHECK: Final[int] = 1 << 26
+#: See IRI_CHARS_BEFORE_RATIO_CHECK
+MAX_IRI_CHARS_PER_ENTRY_CHAR: Final[int] = 1000
+#: Maximum different frames without rows before the first frame with rows (the
+#: stream options), when reading. They are kept until the options are read.
+MAX_FRAMES_BEFORE_OPTIONS: Final[int] = 1024
 
 
 def is_row_layout(version: int) -> bool:

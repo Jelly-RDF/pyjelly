@@ -1,17 +1,28 @@
 import io
 import os
 from collections.abc import Generator, Iterator
-from itertools import chain
+from itertools import chain, repeat
 from typing import IO, Final, TypeVar, cast
 
 from google.protobuf.descriptor import Descriptor, FieldDescriptor
 from google.protobuf.message import DecodeError, Message
-from google.protobuf.proto import parse, parse_length_prefixed
+from google.protobuf.proto import parse
 
 from pyjelly import jelly
 from pyjelly.errors import JellyConformanceError
-from pyjelly.options import MIN_COLUMN_NAME_LOOKUP_SIZE, VERSION_1_2
+from pyjelly.options import (
+    MAX_FRAME_SIZE,
+    MAX_FRAMES_BEFORE_OPTIONS,
+    MAX_ROWS_PER_BYTE,
+    MIN_COLUMN_NAME_LOOKUP_SIZE,
+    ROWS_BEFORE_RATIO_CHECK,
+    VERSION_1_2,
+)
 from pyjelly.parse.decode import ParserOptions, options_from_frame, parser_options
+
+# Called through the message class: upb looks up any attribute of a message as a
+# field name first
+_FRAME_HAS_FIELD: Final = jelly.RdfStreamFrame.HasField
 
 # Protobuf wire types. Fields of any other type use a varint.
 _WIRE_VARINT: Final = 0
@@ -24,6 +35,11 @@ _VARINT_CONTINUATION: Final = 0b1000_0000
 _VARINT_PAYLOAD: Final = 0b0111_1111
 # A protobuf varint is at most 5 bytes long when it encodes a length.
 _MAX_VARINT_SHIFT: Final = 35
+# Any varint is at most 10 bytes long, 64 bits.
+_MAX_VARINT_BITS: Final = 64
+
+# Most bytes read from the input at once, see _read_exactly()
+_READ_CHUNK_SIZE: Final = 1 << 24
 
 # Fields numbered above this need more than one byte for their tag.
 _MAX_SINGLE_BYTE_FIELD: Final = 15
@@ -234,7 +250,9 @@ def _read_exactly(inp: IO[bytes], size: int) -> bytes:
     chunks = []
     remaining = size
     while remaining > 0:
-        chunk = inp.read(remaining)
+        # In chunks, so that a size claimed by a length prefix is only allocated
+        # as the bytes come
+        chunk = inp.read(min(remaining, _READ_CHUNK_SIZE))
         if not chunk:
             break
         chunks.append(chunk)
@@ -325,6 +343,60 @@ DECODE_ERRORS: Final = (DecodeError, UnicodeDecodeError)
 MessageT = TypeVar("MessageT", bound=Message)
 
 
+def _read_length_prefix(inp: IO[bytes]) -> int | None:
+    """
+    Read a varint length prefix, or return None at the end of the input.
+
+    Raises:
+        DecodeError: if the input ends in the middle of it, or it is too long.
+
+    """
+    size = 0
+    shift = 0
+    while True:
+        byte = inp.read(1)
+        if not byte:
+            if shift:
+                msg = "the input ends in the middle of a length prefix"
+                raise DecodeError(msg)
+            return None
+        value = byte[0]
+        size |= (value & _VARINT_PAYLOAD) << shift
+        if not value & _VARINT_CONTINUATION:
+            return size
+        shift += 7
+        if shift >= _MAX_VARINT_BITS:
+            msg = "the length prefix is longer than 10 bytes"
+            raise DecodeError(msg)
+
+
+def read_delimited(inp: IO[bytes], max_size: int = MAX_FRAME_SIZE) -> bytes | None:
+    """
+    Read the bytes of the next length-prefixed message, or None at the end.
+
+    Args:
+        inp (IO[bytes]): stream to read from
+        max_size (int): largest message accepted, in bytes
+
+    Raises:
+        DecodeError: if the length prefix is invalid or larger than `max_size`,
+            or the input ends before the message does.
+        ValueError: if the input is closed.
+
+    """
+    size = _read_length_prefix(inp)
+    if size is None:
+        return None
+    if size > max_size:
+        msg = f"the length prefix claims {size} bytes, more than the {max_size} allowed"
+        raise DecodeError(msg)
+    data = _read_exactly(inp, size)
+    if len(data) < size:
+        msg = f"the input ends {size - len(data)} bytes before the message does"
+        raise DecodeError(msg)
+    return data
+
+
 def parse_delimited(message_class: type[MessageT], inp: IO[bytes]) -> MessageT | None:
     """
     Read the next length-prefixed message, or None at the end of the input.
@@ -335,17 +407,66 @@ def parse_delimited(message_class: type[MessageT], inp: IO[bytes]) -> MessageT |
         ValueError: if the input is closed.
 
     """
-    try:
-        # protobuf annotates `input_bytes` as io.BytesIO, but any IO[bytes] works.
-        return parse_length_prefixed(message_class, inp)  # type: ignore[arg-type]
-    except DECODE_ERRORS:
-        raise
-    except (ValueError, OverflowError) as error:
-        if getattr(inp, "closed", False):
-            raise
-        # The length prefix is cut short, or too large to read
-        msg = f"invalid length prefix ({error})"
-        raise DecodeError(msg) from None
+    data = read_delimited(inp)
+    if data is None:
+        return None
+    return parse(message_class, data)
+
+
+class RowBudget:
+    """
+    Checks that a stream does not have many more rows than bytes.
+
+    A frame of the column layout or of Jelly-SPARQL says how many rows it has,
+    and can repeat one value in all of them. So a few bytes can make millions of
+    rows, which take time and memory to read. After `before_check` rows, the
+    stream can have at most `max_per_byte` rows per byte read.
+
+    Args:
+        max_per_byte (int | None): rows allowed per byte, None for no limit.
+        before_check (int): rows the stream can always have.
+        unit (str): what is counted, for the error message. Jelly-SPARQL counts
+            values (rows times variables), as each takes memory.
+
+    """
+
+    def __init__(
+        self,
+        max_per_byte: int | None = MAX_ROWS_PER_BYTE,
+        before_check: int = ROWS_BEFORE_RATIO_CHECK,
+        unit: str = "rows",
+    ) -> None:
+        self.max_per_byte = max_per_byte
+        self.before_check = before_check
+        self.unit = unit
+        self.rows = 0
+        self.bytes_read = 0
+
+    def add_bytes(self, size: int) -> None:
+        """Count `size` bytes read, before the rows they hold."""
+        self.bytes_read += size
+
+    def add_rows(self, rows: int) -> None:
+        """
+        Count `rows` rows.
+
+        Raises:
+            JellyConformanceError: if the stream has too many rows for its size.
+
+        """
+        self.rows += rows
+        limit = self.max_per_byte
+        if (
+            limit is not None
+            and self.rows > self.before_check
+            and self.rows > limit * self.bytes_read
+        ):
+            unit = self.unit
+            msg = (
+                f"the stream has {self.rows} {unit} in {self.bytes_read} bytes, "
+                f"more than the {limit} {unit} per byte allowed"
+            )
+            raise JellyConformanceError(msg)
 
 
 def _not_jelly(error: Exception) -> JellyConformanceError:
@@ -353,14 +474,42 @@ def _not_jelly(error: Exception) -> JellyConformanceError:
     return JellyConformanceError(msg)
 
 
-def frame_iterator(inp: IO[bytes]) -> Generator[jelly.RdfStreamFrame]:
+def _column_rows(frame: jelly.RdfStreamFrame) -> int:
+    """Return the statements of a frame of the column layout, 0 for other frames."""
+    if _FRAME_HAS_FIELD(frame, "columns"):
+        return frame.columns.row_count
+    return 0
+
+
+def frame_iterator(
+    inp: IO[bytes], budget: RowBudget | None = None
+) -> Generator[jelly.RdfStreamFrame]:
+    """
+    Yield the frames of a delimited Jelly-RDF stream.
+
+    Args:
+        inp (IO[bytes]): the stream, after the hint header
+        budget (RowBudget | None): checks the rows of the column layout against
+            the bytes read. A default one if None.
+
+    Raises:
+        JellyConformanceError: if the stream isn't Jelly-RDF, or has too many
+            rows for its size.
+
+    """
+    if budget is None:
+        budget = RowBudget()
     while True:
         try:
-            frame = parse_delimited(jelly.RdfStreamFrame, inp)
+            data = read_delimited(inp)
+            if data is None:
+                return
+            frame = parse(jelly.RdfStreamFrame, data)
         except DECODE_ERRORS as error:
             raise _not_jelly(error) from None
-        if frame is None:
-            return
+        # The length prefix takes at least one byte
+        budget.add_bytes(len(data) + 1)
+        budget.add_rows(_column_rows(frame))
         yield frame
 
 
@@ -399,24 +548,41 @@ def get_options_and_frames(
 
     if is_delimited:
         first_frame = None
-        skipped_frames = []
+        # The frames before the first one with rows, as runs of equal frames: a
+        # run of empty frames costs one byte per frame to send
+        skipped_frames: list[jelly.RdfStreamFrame] = []
+        repeats: list[int] = []
         frames = frame_iterator(inp)
         for frame in frames:
-            if not frame.rows:
-                skipped_frames.append(frame)
-            else:
+            if frame.rows:
                 first_frame = frame
                 break
+            if skipped_frames and skipped_frames[-1] == frame:
+                repeats[-1] += 1
+                continue
+            if len(skipped_frames) == MAX_FRAMES_BEFORE_OPTIONS:
+                msg = (
+                    f"the stream has more than {MAX_FRAMES_BEFORE_OPTIONS} different "
+                    "frames before the stream options"
+                )
+                raise JellyConformanceError(msg)
+            skipped_frames.append(frame)
+            repeats.append(1)
+        skipped = chain.from_iterable(map(repeat, skipped_frames, repeats))
         if first_frame is None:
-            return _empty_stream_options(delimited=True), iter(skipped_frames)
+            return _empty_stream_options(delimited=True), skipped
 
         options = options_from_frame(first_frame, delimited=True)
-        return options, chain(skipped_frames, (first_frame,), frames)
+        return options, chain(skipped, (first_frame,), frames)
 
+    data = inp.read()
     try:
-        frame = parse(jelly.RdfStreamFrame, inp.read())
+        frame = parse(jelly.RdfStreamFrame, data)
     except DECODE_ERRORS as error:
         raise _not_jelly(error) from None
+    budget = RowBudget()
+    budget.add_bytes(len(data))
+    budget.add_rows(_column_rows(frame))
 
     if not frame.rows:
         return _empty_stream_options(delimited=False), iter((frame,))

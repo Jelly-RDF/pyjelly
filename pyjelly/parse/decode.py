@@ -14,7 +14,9 @@ from mypy_extensions import mypyc_attr
 from pyjelly import jelly
 from pyjelly.errors import JellyConformanceError
 from pyjelly.options import (
+    IRI_CHARS_BEFORE_RATIO_CHECK,
     MAX_DATATYPE_LOOKUP_SIZE,
+    MAX_IRI_CHARS_PER_ENTRY_CHAR,
     MAX_NAME_LOOKUP_SIZE,
     MAX_PREFIX_LOOKUP_SIZE,
     MAX_VERSION,
@@ -433,6 +435,9 @@ class Decoder:
         jelly.RdfDefaultGraph: "decode_default_graph",
         jelly.RdfTriple: "decode_quoted_triple",
     }
+    names: LookupDecoder
+    prefixes: LookupDecoder
+    datatypes: LookupDecoder
 
     def __init__(self, adapter: Adapter) -> None:
         """
@@ -448,6 +453,12 @@ class Decoder:
 
         """
         self.adapter = adapter
+        # Characters of the IRIs made so far, and of the name and prefix entries
+        # of lookups emptied since, see new_iri()
+        self.iri_chars = 0
+        self.iris_made = 0
+        self.emptied_entry_chars = 0
+        self.lookups_made = False
         self.new_lookups()
         # The last s, p, o and g terms, for repeated terms
         self.repeated_terms: list[object] = [_MISSING] * 4
@@ -467,6 +478,9 @@ class Decoder:
 
     def new_lookups(self) -> None:
         """Make empty lookups, of the sizes in the options."""
+        if self.lookups_made:
+            self.emptied_entry_chars += self.names.chars + self.prefixes.chars
+        self.lookups_made = True
         lookup_preset = self.options.lookup_preset
         self.names = LookupDecoder(lookup_size=lookup_preset.max_names)
         self.prefixes = LookupDecoder(lookup_size=lookup_preset.max_prefixes)
@@ -647,10 +661,40 @@ class Decoder:
         return self.new_iri(name_index, name, prefix)
 
     def new_iri(self, name_index: int, name: str, prefix: str) -> Any:
-        """Make an IRI term, and cache it for its name entry."""
-        term = self.adapter.iri(iri=prefix + name)
+        """
+        Make an IRI term, and cache it for its name entry.
+
+        Raises:
+            JellyConformanceError: if the stream has made many more characters of
+                IRIs than its name and prefix entries have (see
+                IRI_CHARS_BEFORE_RATIO_CHECK).
+
+        """
+        iri = prefix + name
+        self.iri_chars += len(iri)
+        self.iris_made += 1
+        if self.iri_chars > IRI_CHARS_BEFORE_RATIO_CHECK:
+            self.check_iri_chars()
+        term = self.adapter.iri(iri=iri)
         self.iri_cache[name_index] = _CachedIri(name, prefix, term)
         return term
+
+    def check_iri_chars(self) -> None:
+        """Check the characters of the IRIs made against those of the entries."""
+        # Each IRI made also takes at least a byte to refer to its entries
+        entry_chars = (
+            self.emptied_entry_chars
+            + self.names.chars
+            + self.prefixes.chars
+            + self.iris_made
+        )
+        if self.iri_chars > MAX_IRI_CHARS_PER_ENTRY_CHAR * entry_chars:
+            msg = (
+                f"the stream made {self.iri_chars} characters of IRIs from "
+                f"{entry_chars} characters of name and prefix entries, more than "
+                f"{MAX_IRI_CHARS_PER_ENTRY_CHAR} times as many"
+            )
+            raise JellyConformanceError(msg)
 
     def decode_default_graph(self, _: jelly.RdfDefaultGraph) -> Any:
         return self.adapter.default_graph()
