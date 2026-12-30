@@ -8,7 +8,6 @@ when mypyc builds pyjelly, so its classes are only `Any` to the type checker her
 from __future__ import annotations
 
 from collections.abc import Iterable
-from itertools import chain
 from typing import Any, Final
 from typing_extensions import Never, override
 
@@ -164,7 +163,7 @@ class RDFLibGraphsAdapter(RDFLibQuadsBaseAdapter):
 
     @override
     def triple(self, terms: Iterable[Any]) -> Quad:
-        return Quad(*chain(terms, [self._graph_id]))
+        return _new_tuple(Quad, (*terms, self._graph_id))
 
     @override
     def graph_end(self) -> None:

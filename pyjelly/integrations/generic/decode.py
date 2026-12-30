@@ -7,7 +7,6 @@ Compiled with mypyc, like the decoder that calls them.
 from __future__ import annotations
 
 from collections.abc import Iterable
-from itertools import chain
 from typing import Any, Final
 from typing_extensions import override
 
@@ -162,7 +161,7 @@ class GenericGraphsAdapter(GenericQuadsBaseAdapter):
 
     @override
     def triple(self, terms: Iterable[Any]) -> Quad:
-        return Quad(*chain(terms, [self._graph_id]))
+        return _new_tuple(Quad, (*terms, self._graph_id))
 
     @override
     def graph_end(self) -> None:
