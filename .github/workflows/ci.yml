@@ -24,7 +24,9 @@ jobs:
   check:
     if: ${{ !cancelled() }}
     name: ${{ matrix.conformance-tests && '(conformance) ' || '' }}${{ matrix.version }} ${{ matrix.platform }} ${{ matrix.backend == 'python' && '(py-backend)' || '' }}
-    runs-on: ${{ matrix.platform }}
+    # Mac jobs run on Blacksmith. The platform name stays the same, because it is a part of
+    # the job name, and "3.15 macos-latest" is a required check.
+    runs-on: ${{ matrix.platform == 'macos-latest' && 'blacksmith-6vcpu-macos-latest' || matrix.platform }}
 
     env:
       UV_PYTHON: ${{ matrix.version }}
