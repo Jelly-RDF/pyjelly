@@ -2,7 +2,10 @@
 requires = [
   "hatchling>=1.24",
   "hatch-mypyc; platform_python_implementation == 'CPython'",
-  "mypy[mypyc]>=2.4; platform_python_implementation == 'CPython'",
+  # uv.lock does not apply to build dependencies, so without an upper bound every build
+  # (also from the sdist) uses the newest mypy. New minor versions often report new type
+  # errors, which fail the build. Raise the bound after testing with the new version.
+  "mypy[mypyc]>=2.4,<2.6; platform_python_implementation == 'CPython'",
 ]
 build-backend = "hatchling.build"
 
