@@ -28,7 +28,7 @@ jobs:
           - os: macos-15-intel
             arch: x86_64
             artifact_suffix: macos-x86_64
-          - os: macos-15
+          - os: blacksmith-6vcpu-macos-latest
             arch: arm64
             artifact_suffix: macos-arm64
           # Windows

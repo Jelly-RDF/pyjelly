@@ -24,7 +24,7 @@ jobs:
   check:
     if: ${{ !cancelled() }}
     name: ${{ matrix.conformance-tests && '(conformance) ' || '' }}${{ matrix.version }} ${{ matrix.platform }} ${{ matrix.backend == 'python' && '(py-backend)' || '' }}
-    runs-on: ${{ matrix.platform }}
+    runs-on: ${{ matrix.platform == 'macos-latest' && 'blacksmith-6vcpu-macos-latest' || matrix.platform }}
 
     env:
       UV_PYTHON: ${{ matrix.version }}
